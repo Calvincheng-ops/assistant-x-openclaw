@@ -2,6 +2,7 @@ import os
 import platform
 import subprocess
 import sys
+import threading
 import time
 
 _is_windows = sys.platform.startswith("win") or platform.system() == "Windows"
@@ -16,6 +17,7 @@ _output_sr = None
 _input_device = None
 _input_device_setting = None
 _input_device_resolved = False
+_playback_lock = threading.RLock()
 
 
 def resolve_input_device():
@@ -182,17 +184,22 @@ def play_array(audio, sr, volume: float = 1.0, blocking: bool = True, stop_check
         audio = audio * np.float32(volume)
     np.clip(audio, -1.0, 1.0, out=audio)  # 兜底防削波
 
-    sd.play(audio, samplerate=sr, device=_resolve_output_device())
-    if blocking:
-        if stop_check is None:
-            sd.wait()
-        else:
-            deadline = time.time() + len(audio) / float(sr) + 0.1
-            while time.time() < deadline:
-                if stop_check():
-                    sd.stop()
-                    break
-                time.sleep(0.05)
+    # PortAudio/CoreAudio can crash the whole process when two convenience
+    # output streams overlap (for example wake.wav followed immediately by the
+    # spoken wake acknowledgement). Keep each blocking playback transaction
+    # exclusive while leaving the independent microphone InputStream running.
+    with _playback_lock:
+        sd.play(audio, samplerate=sr, device=_resolve_output_device())
+        if blocking:
+            if stop_check is None:
+                sd.wait()
+            else:
+                deadline = time.time() + len(audio) / float(sr) + 0.1
+                while time.time() < deadline:
+                    if stop_check():
+                        sd.stop()
+                        break
+                    time.sleep(0.05)
     return True
 
 
