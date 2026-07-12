@@ -234,7 +234,11 @@ from lifecycle import get_lifecycle_manager
 from media_pause import MediaPauseHook
 from dock_control import DockAutohideHook
 from task_broker import TaskBroker, TaskEvent
-from command_intents import is_exit_intent
+from command_intents import (
+    is_exit_intent,
+    is_playback_interrupt,
+    should_protect_microphone,
+)
 
 # 文件级诊断/错误日志（只落盘，不进控制中心）
 _diag = get_diag_logger()
@@ -702,6 +706,8 @@ class VoiceAssistant:
         self._stop_openclaw_request = threading.Event()
         self._ignore_next_result = False
         self._suppress_recognition_until_tts_done = False
+        self._active_output_text = ""
+        self._active_output_lock = threading.Lock()
         self._last_diag_log = 0.0  # 监听循环诊断日志节流时间戳（文件级，不进控制中心）
         self._last_interrupt_time = 0  # 记录上次打断时间，用于防止误触发
         self._last_wake_time = 0  # 记录上次唤醒时间，唤醒后保护期内跳过退出检测
@@ -1189,6 +1195,15 @@ class VoiceAssistant:
         print(f"[切换] 已切换到: {self.current_cfg['name']} ({assistant_id})")
         return True
 
+    def _remember_active_output(self, text: str):
+        """Record text that can currently reach the microphone from speakers."""
+        with self._active_output_lock:
+            self._active_output_text = text or ""
+
+    def _current_active_output(self) -> str:
+        with self._active_output_lock:
+            return self._active_output_text
+
     def _on_task_event(self, event: TaskEvent):
         """只排入用户真正需要知道的阶段通知，并按任务/阶段去重。"""
         if event.status not in {"running", "waiting_user", "succeeded", "failed", "interrupted"}:
@@ -1239,6 +1254,7 @@ class VoiceAssistant:
             if not self.is_awake:
                 continue
             try:
+                self._remember_active_output(message)
                 self.visual.show_ai_text(message)
                 text_to_speech_play(message)
                 while is_tts_playing() and not self.stop_event.is_set():
@@ -1597,6 +1613,8 @@ class VoiceAssistant:
         recognition_stream = None
         recognition_result = ""
         keyword_stream = self.keyword_spotter.create_stream()
+        interrupt_stream = self.recognizer.create_stream()
+        playback_guard_active = False
         audio_stream = None
         vad_stream = None
         audio_buffer = []
@@ -1699,14 +1717,28 @@ class VoiceAssistant:
                     time.sleep(0.05)
                     self._clear_queue()
                     keyword_stream = self.keyword_spotter.create_stream()
+                    interrupt_stream = self.recognizer.create_stream()
+                    playback_guard_active = False
                     start_audio_stream()
                     time.sleep(0.05)
                     self._clear_queue()
                     print("[重置] 已完成，继续等待唤醒词...")
                     continue
 
-                # 处理中（OpenClaw请求→TTS播报完毕），只检测唤醒词以支持打断
-                if self._is_processing:
+                # Querying or speaking: keep the microphone open for barge-in,
+                # but never route ordinary speaker echo into the command path.
+                # Task notifications can speak while _is_processing is false,
+                # so is_tts_playing() is part of this gate as well.
+                playback_protected = should_protect_microphone(
+                    self._is_processing,
+                    is_tts_playing(),
+                )
+                if playback_protected:
+                    if not playback_guard_active:
+                        playback_guard_active = True
+                        recognition_result = ""
+                        recognition_stream = self.recognizer.create_stream()
+                        interrupt_stream = self.recognizer.create_stream()
                     try:
                         audio_data = self.audio_queue.get(timeout=0.5)
                     except queue.Empty:
@@ -1728,6 +1760,34 @@ class VoiceAssistant:
                     samples = audio_data.reshape(-1)
                     asr_samples = self._resample_for_asr(samples)
                     keyword_stream.accept_waveform(self._asr_rate, asr_samples)
+                    interrupt_stream.accept_waveform(self._asr_rate, asr_samples)
+
+                    while self.recognizer.is_ready(interrupt_stream):
+                        self.recognizer.decode_stream(interrupt_stream)
+                    interrupt_result = self.recognizer.get_result(interrupt_stream)
+                    interrupt_triggered = False
+                    if interrupt_result and is_playback_interrupt(
+                        _apply_text_corrections(interrupt_result.strip()),
+                        self._current_active_output(),
+                        EXIT_KEYWORDS | INSTANT_EXIT_KEYWORDS,
+                        INSTANT_EXIT_FUZZY,
+                    ):
+                        print(
+                            f"\n[打断] 播报/查询期间收到退出指令: "
+                            f"{interrupt_result.strip()}"
+                        )
+                        self.exit_standby(instant=True)
+                        interrupt_stream = self.recognizer.create_stream()
+                        keyword_stream = self.keyword_spotter.create_stream()
+                        recognition_stream = self.recognizer.create_stream()
+                        recognition_result = ""
+                        self._clear_queue()
+                        interrupt_triggered = True
+                    elif self.recognizer.is_endpoint(interrupt_stream):
+                        interrupt_stream = self.recognizer.create_stream()
+
+                    if interrupt_triggered:
+                        continue
 
                     while self.keyword_spotter.is_ready(keyword_stream):
                         self.keyword_spotter.decode_stream(keyword_stream)
@@ -1755,6 +1815,21 @@ class VoiceAssistant:
                             break
 
                     self._clear_queue()
+                    continue
+
+                if playback_guard_active:
+                    # Playback just ended. Reset every recognition stream and
+                    # drop buffered/tail echo before normal commands resume.
+                    playback_guard_active = False
+                    recognition_result = ""
+                    recognition_stream = self.recognizer.create_stream()
+                    interrupt_stream = self.recognizer.create_stream()
+                    keyword_stream = self.keyword_spotter.create_stream()
+                    self._clear_queue()
+                    time.sleep(0.12)
+                    self._clear_queue()
+                    self.last_voice_time = time.time()
+                    print("[回声抑制] 播放结束，已清理尾部回声，恢复普通识别")
                     continue
 
                 if audio_stream is None:
@@ -2191,6 +2266,7 @@ class VoiceAssistant:
     def _on_recognized(self, text: str):
         """识别结果 → 发送给 OpenClaw → 整体合成播报回复"""
         print(f"\n[→ OpenClaw] 已接收语音输入（{len(text)} 字）")
+        self._remember_active_output("")
 
         # 在发送给 OpenClaw 之前的一瞬间，还原特效大小
         self.visual.reset_speaking_scale()
@@ -2365,6 +2441,7 @@ class VoiceAssistant:
                     received_chunks.append(chunk)
                     full_text = "".join(received_chunks)
                     print(chunk, end="", flush=True)
+                    self._remember_active_output(full_text)
                     self.visual.show_ai_text(full_text)
                     # 累积到朗读缓冲，遇句末标点立即切句入队
                     with tts_buf_lock:

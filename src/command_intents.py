@@ -46,6 +46,14 @@ _DEFAULT_EXIT_VARIANTS = (
     "exit",
     "quit",
 )
+_EXIT_ECHO_GROUPS = (
+    {"退下", "退下吧", "退一下", "退一退", "推一下", "推一推"},
+    {"退出", "退出吧"},
+    {"结束", "结束吧"},
+    {"standdown"},
+    {"exit"},
+    {"quit"},
+)
 
 
 def normalize_voice_command(text: str) -> str:
@@ -102,3 +110,33 @@ def is_exit_intent(
             return True
 
     return False
+
+
+def should_protect_microphone(is_processing: bool, tts_playing: bool) -> bool:
+    """Keep normal commands out of the pipeline while Jarvis may be audible."""
+    return bool(is_processing or tts_playing)
+
+
+def is_playback_interrupt(
+    text: str,
+    assistant_speech: str = "",
+    exit_keywords: Iterable[str] = (),
+    fuzzy_keywords: Iterable[str] = (),
+) -> bool:
+    """Accept an explicit stand-down during playback, but reject self-echo.
+
+    The microphone remains open for barge-in.  A transcript is actionable only
+    when it is a local exit intent and the same normalized phrase is not part
+    of the assistant text currently being spoken.
+    """
+    if not is_exit_intent(text, exit_keywords, fuzzy_keywords):
+        return False
+
+    command = normalize_voice_command(text)
+    spoken = normalize_voice_command(assistant_speech)
+    if command and spoken and command in spoken:
+        return False
+    for group in _EXIT_ECHO_GROUPS:
+        if command in group and any(variant in spoken for variant in group):
+            return False
+    return True
