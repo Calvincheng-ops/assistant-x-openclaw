@@ -236,7 +236,7 @@ class HermesBridge:
             return None
 
         request_id = self.start_request()
-        logger.info("发送(流式 Hermes): %s [request_id=%s]", text, request_id)
+        logger.info("发送 Hermes 流式请求 [request_id=%s chars=%d]", request_id, len(text))
 
         try:
             resp = requests.post(

@@ -118,13 +118,15 @@ def setup_logging(project_dir, keep=15):
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_path = os.path.join(logs_dir, f"jarvis_{ts}_{os.getpid()}.log")
 
-    # stdout/stderr 仅做控制台行首时间戳，不再把全部输出落盘——日志文件只保留
-    # error 级（见下方 FileHandler）。终端/控制中心读的是进程 stdout，不受影响。
+    # 完整运行日志：print、stdout/stderr 与 logging 都经 Tee 同时进入控制中心
+    # 和日志文件。行缓冲确保进程异常退出时也尽量保留最后几行诊断信息。
+    run_log = open(log_path, "a", encoding="utf-8", buffering=1)
     _tee_state = {"line_start": True}
-    sys.stdout = _Tee(sys.stdout, None, _tee_state)
-    sys.stderr = _Tee(sys.stderr, None, _tee_state)
+    sys.stdout = _Tee(sys.stdout, run_log, _tee_state)
+    sys.stderr = _Tee(sys.stderr, run_log, _tee_state)
+    atexit.register(run_log.close)
 
-    # 控制台 logging（INFO+，与 print 一起进终端/控制中心，不落盘）
+    # 控制台 logging（INFO+，与 print 一起进终端/控制中心并由 Tee 落盘）
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     console = logging.StreamHandler(sys.stdout)
@@ -135,24 +137,21 @@ def setup_logging(project_dir, keep=15):
     root.handlers.clear()
     root.addHandler(console)
 
-    # ── 日志文件：只记录 ERROR 及以上，其余一律不落盘 ──────────────
-    file_handler = logging.FileHandler(log_path, encoding="utf-8")
-    file_handler.setLevel(logging.ERROR)
-    file_handler.setFormatter(
+    # diag logger 直接写同一运行日志，但不传播到 root，因此不会刷控制中心。
+    # 仅 .error()/.exception() 写入；普通运行输出已由 Tee 完整留存。
+    diag_handler = logging.FileHandler(log_path, encoding="utf-8")
+    diag_handler.setLevel(logging.ERROR)
+    diag_handler.setFormatter(
         logging.Formatter(
             "[%(asctime)s] [%(levelname)s] %(name)s: %(message)s",
             datefmt="%Y-%m-%d %H:%M:%S",
         )
     )
-    root.addHandler(file_handler)
-    atexit.register(file_handler.close)
-
-    # diag logger 沿用同一份 error 文件（propagate=False，仍只落盘不进控制中心）。
-    # 仅 .error()/.exception() 会写入，.info()/.warning() 一律忽略。
+    atexit.register(diag_handler.close)
     diag = logging.getLogger(DIAG_LOGGER_NAME)
     diag.setLevel(logging.ERROR)
     diag.handlers.clear()
-    diag.addHandler(file_handler)
+    diag.addHandler(diag_handler)
     diag.propagate = False
 
     # 未捕获异常也写进 error 文件，避免崩溃信息只出现在终端
@@ -166,5 +165,5 @@ def setup_logging(project_dir, keep=15):
     sys.excepthook = _log_uncaught
 
     _cleanup_old_logs(logs_dir, keep)
-    print(f"[日志] 错误日志(仅 error 落盘): {log_path}")
+    print(f"[日志] 完整运行日志: {log_path}")
     return log_path

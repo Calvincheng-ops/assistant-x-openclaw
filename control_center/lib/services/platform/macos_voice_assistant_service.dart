@@ -22,9 +22,21 @@ class MacOSVoiceAssistantService implements VoiceAssistantServiceBase {
     return '$home/.openclaw/workspace/voice-assistant/assistant-x-openclaw';
   }
 
+  String get _stopSentinelPath => '$expandedPath/.assistant_stopped';
+
+  Future<void> _setIntentionallyStopped(bool stopped) async {
+    final sentinel = File(_stopSentinelPath);
+    if (stopped) {
+      await sentinel.writeAsString('stopped by control center\n', flush: true);
+    } else if (await sentinel.exists()) {
+      await sentinel.delete();
+    }
+  }
+
   @override
   Future<void> start() async {
     if (_isStarting) return;
+    await _setIntentionallyStopped(false);
     _isStarting = true;
     _shouldKeepRunning = true;
     _processExited = false;
@@ -93,6 +105,7 @@ class MacOSVoiceAssistantService implements VoiceAssistantServiceBase {
 
   @override
   Future<void> stop() async {
+    await _setIntentionallyStopped(true);
     _shouldKeepRunning = false;
     _isStarting = false;
     _monitorTimer?.cancel();
@@ -118,6 +131,7 @@ class MacOSVoiceAssistantService implements VoiceAssistantServiceBase {
 
   @override
   Future<void> forceCleanup() async {
+    await _setIntentionallyStopped(true);
     _shouldKeepRunning = false;
     _monitorTimer?.cancel();
     _monitorTimer = null;
@@ -133,7 +147,7 @@ class MacOSVoiceAssistantService implements VoiceAssistantServiceBase {
   }
 
   Future<void> cleanupOldProcesses() async {
-    final ports = [17888, 17889];
+    final ports = [17888, 17889, 18790];
     for (final port in ports) {
       try {
         final result = await Process.run('lsof', ['-ti', ':$port']);

@@ -219,7 +219,7 @@ class OpenClawBridge:
         if not text or not text.strip():
             return None
 
-        logger.info(f"发送: {text}")
+        logger.info("发送请求 [chars=%d]", len(text))
 
         try:
             resp = requests.post(
@@ -284,7 +284,7 @@ class OpenClawBridge:
             return None
 
         request_id = self.start_request()
-        logger.info(f"发送(流式): {text} [request_id={request_id}]")
+        logger.info("发送流式请求 [request_id=%s chars=%d]", request_id, len(text))
 
         try:
             resp = requests.post(

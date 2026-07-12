@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -22,6 +23,7 @@ class HomePageState extends State<HomePage> {
   static const int _maxLogs = 1000;
   final _scrollController = ScrollController();
   bool _isRunning = false;
+  Timer? _statusTimer;
   // 「假全选」标志：虚拟化下无法原生选中屏幕外的行，改为给每一行渲染时刷选中底色。
   // 因底色在 itemBuilder 里按此标志绘制，滚动到任意行都是高亮的，视觉上等同全选。
   bool _allSelected = false;
@@ -58,6 +60,31 @@ class HomePageState extends State<HomePage> {
       });
     });
     _startTcpServer();
+    _syncRunningState();
+    _statusTimer = Timer.periodic(
+      const Duration(seconds: 2),
+      (_) => _syncRunningState(),
+    );
+  }
+
+  Future<void> _syncRunningState() async {
+    var running = false;
+    Socket? socket;
+    try {
+      socket = await Socket.connect(
+        InternetAddress.loopbackIPv4,
+        18790,
+        timeout: const Duration(milliseconds: 500),
+      );
+      running = true;
+    } catch (_) {
+      running = false;
+    } finally {
+      await socket?.close();
+    }
+    if (mounted && running != _isRunning) {
+      setState(() => _isRunning = running);
+    }
   }
 
   Future<void> _initNotifications() async {
@@ -215,6 +242,7 @@ class HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
+    _statusTimer?.cancel();
     _tcpServer?.close();
     _service.dispose();
     _scrollController.dispose();
@@ -223,12 +251,12 @@ class HomePageState extends State<HomePage> {
 
   void _start() async {
     await _service.start();
-    setState(() => _isRunning = _service.isRunning);
+    await _syncRunningState();
   }
 
   void _stop() async {
     await _service.stop();
-    setState(() => _isRunning = false);
+    await _syncRunningState();
   }
 
   void _clearConsole() {
@@ -270,15 +298,13 @@ class HomePageState extends State<HomePage> {
   }
 
   Future<void> _forceStop() async {
-    if (Platform.isMacOS) {
+    if (Platform.isMacOS || Platform.isWindows) {
       final service = _service as dynamic;
       await service.forceCleanup();
-    } else if(Platform.isWindows){
-      final service = _service as dynamic;
-      await service.forceCleanup();
-    }else {
-      _service.stop();
+    } else {
+      await _service.stop();
     }
+    await _syncRunningState();
   }
 
   @override

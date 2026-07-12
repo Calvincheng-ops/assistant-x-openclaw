@@ -18,7 +18,7 @@ import time
 import threading
 import queue
 import tempfile
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 
 
@@ -36,50 +36,129 @@ API_PORT = 18790
 
 
 class _ExitAPIHandler(BaseHTTPRequestHandler):
+    _MAX_JSON_BODY = 256 * 1024
+
+    def _json(self, status: int, payload: dict):
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _body(self) -> dict:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise ValueError("invalid Content-Length")
+        if length < 0 or length > self._MAX_JSON_BODY:
+            raise ValueError("request body too large")
+        if not length:
+            return {}
+        value = json.loads(self.rfile.read(length).decode("utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("JSON body must be an object")
+        return value
+
+    @property
+    def _broker(self):
+        return getattr(_assistant_instance, "task_broker", None)
+
     def do_POST(self):
         global _dnd_mode
-        if self.path == "/exit":
-            if _assistant_instance is not None:
+        try:
+            if self.path == "/exit":
+                if _assistant_instance is None:
+                    self._json(404, {"error": "assistant not ready"})
+                    return
                 threading.Thread(
-                    target=_assistant_instance.exit_standby, daemon=True
+                    target=_assistant_instance.exit_standby,
+                    kwargs={"instant": True},
+                    daemon=True,
                 ).start()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "ok"}).encode())
+                self._json(200, {"status": "ok"})
+            elif self.path == "/dnd":
+                _dnd_mode = True
+                self._json(200, {"status": "ok", "dnd": True})
+            elif self.path == "/dnd/disable":
+                _dnd_mode = False
+                self._json(200, {"status": "ok", "dnd": False})
+            elif self.path == "/tasks":
+                if not self._broker:
+                    self._json(503, {"error": "task broker not ready"})
+                    return
+                body = self._body()
+                result = self._broker.submit(
+                    body.get("instruction", ""),
+                    body.get("summary", ""),
+                    body.get("task_id") or None,
+                )
+                self._json(201, result)
+            elif self.path == "/tasks/cancel":
+                if not self._broker:
+                    self._json(503, {"error": "task broker not ready"})
+                    return
+                body = self._body()
+                scope = body.get("scope")
+                if scope == "all":
+                    result = self._broker.cancel_all()
+                elif scope == "current":
+                    result = self._broker.cancel(current=True)
+                elif scope == "task":
+                    result = self._broker.cancel(task_id=body.get("task_id"))
+                else:
+                    raise ValueError("scope must be current, task, or all")
+                self._json(200, result)
+            elif self.path.startswith("/tasks/") and self.path.endswith("/progress"):
+                if not self._broker:
+                    self._json(503, {"error": "task broker not ready"})
+                    return
+                task_id = self.path[len("/tasks/"):-len("/progress")].strip("/")
+                if not task_id or "/" in task_id:
+                    raise ValueError("invalid task id")
+                body = self._body()
+                result = self._broker.progress(
+                    task_id,
+                    body.get("status", ""),
+                    body.get("stage", ""),
+                    body.get("message", ""),
+                )
+                self._json(200, result)
             else:
-                self.send_response(404)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps({"error": "assistant not ready"}).encode())
-        elif self.path == "/dnd":
-            _dnd_mode = True
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps({"status": "ok", "dnd": True}).encode())
-        elif self.path == "/dnd/disable":
-            _dnd_mode = False
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps({"status": "ok", "dnd": False}).encode())
-        else:
-            self.send_response(404)
-            self.end_headers()
+                self._json(404, {"error": "not found"})
+        except KeyError as exc:
+            self._json(404, {"error": str(exc)})
+        except (ValueError, json.JSONDecodeError) as exc:
+            self._json(400, {"error": str(exc)})
+        except Exception:
+            _diag.exception("Task API request failed")
+            self._json(500, {"error": "internal error"})
 
     def do_GET(self):
-        # 摄像头抓帧：抓一帧 JPEG 直接回给调用方（Hermes 用 curl -o 落地后交 vision_analyze）
-        if self.path.startswith("/camera/snapshot"):
-            import tempfile
-            from camera import get_camera_controller
+        if self.path == "/tasks" or self.path.startswith("/tasks/"):
+            if not self._broker:
+                self._json(503, {"error": "task broker not ready"})
+                return
+            try:
+                task_id = (
+                    None
+                    if self.path == "/tasks"
+                    else self.path[len("/tasks/") :].strip("/")
+                )
+                if task_id and "/" in task_id:
+                    raise ValueError("invalid task id")
+                self._json(200, self._broker.status(task_id or None))
+            except KeyError as exc:
+                self._json(404, {"error": str(exc)})
+            except ValueError as exc:
+                self._json(400, {"error": str(exc)})
+            return
 
+        if self.path.startswith("/camera/snapshot"):
+            from camera import get_camera_controller
             cam = get_camera_controller()
             if not cam.is_available():
-                self.send_response(503)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps({"error": "camera unavailable"}).encode())
+                self._json(503, {"error": "camera unavailable"})
                 return
             out = os.path.join(tempfile.gettempdir(), "jarvis_cam_snapshot.jpg")
             path = cam.capture(out)
@@ -91,15 +170,9 @@ class _ExitAPIHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(data)
             else:
-                self.send_response(500)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps(
-                    {"error": "capture failed (摄像头未授权？首次需在控制中心授权)"}
-                ).encode())
+                self._json(500, {"error": "capture failed"})
         else:
-            self.send_response(404)
-            self.end_headers()
+            self._json(404, {"error": "not found"})
 
     def log_message(self, format, *args):
         pass
@@ -112,7 +185,7 @@ def _start_api_server():
     last_err = None
     for attempt in range(5):
         try:
-            server = HTTPServer(("127.0.0.1", API_PORT), _ExitAPIHandler)
+            server = ThreadingHTTPServer(("127.0.0.1", API_PORT), _ExitAPIHandler)
             break
         except OSError as e:
             last_err = e
@@ -158,6 +231,8 @@ from log_setup import setup_logging, get_diag_logger
 from lifecycle import get_lifecycle_manager
 from media_pause import MediaPauseHook
 from dock_control import DockAutohideHook
+from task_broker import TaskBroker, TaskEvent
+from command_intents import is_exit_intent
 
 # 文件级诊断/错误日志（只落盘，不进控制中心）
 _diag = get_diag_logger()
@@ -487,8 +562,15 @@ def _apply_assistant_config(cfg: dict):
     EXIT_LINES = list(cfg.get("exit_lines", []))
 
 
+def _is_exit_command(text: str) -> bool:
+    configured = EXIT_KEYWORDS | INSTANT_EXIT_KEYWORDS
+    return is_exit_intent(text, configured, INSTANT_EXIT_FUZZY)
+
+
 def _is_instant_exit(text: str) -> bool:
-    return text in INSTANT_EXIT_KEYWORDS or text in INSTANT_EXIT_FUZZY
+    # All explicit local stand-down commands are immediate.  The LLM must not
+    # get a chance to merely acknowledge them while the microphone stays live.
+    return _is_exit_command(text)
 
 
 # ── 唤醒 / 退出随机话术 ──────────────────────────────────────
@@ -624,6 +706,8 @@ class VoiceAssistant:
         self._keyword_stream_reset_event = (
             threading.Event()
         )  # 用于通知主循环重置 keyword_stream
+        self._exit_state_lock = threading.Lock()
+        self._exit_in_progress = False
 
         self.keyword_spotter = self._create_keyword_spotter()
         # 始终创建流式识别器（用于连续对话模式）
@@ -680,6 +764,24 @@ class VoiceAssistant:
         self.openclaw = None
         self._init_openclaw()
 
+        # Executor 使用独立 bridge/session；Task Broker 保证严格 FIFO 串行。
+        self._task_notifications = queue.Queue()
+        self._task_notice_seen = set()
+        self._task_notice_generation = 0
+        self._task_notice_lock = threading.Lock()
+        runtime_dir = os.path.join(_PROJECT_DIR, "runtime")
+        self.task_broker = TaskBroker(
+            os.path.join(runtime_dir, "task_broker.sqlite3"),
+            executor_factory=lambda: get_bridge(agent_id="executor", namespace="executor"),
+            on_event=self._on_task_event,
+        )
+        self.task_broker.start()
+        threading.Thread(
+            target=self._task_notification_loop,
+            daemon=True,
+            name="task-notifications",
+        ).start()
+
         print("语音助手初始化完成！")
         print(
             f"已加载 {len(all_assistants)} 个 assistant: {[a['name'] for a in all_assistants]}"
@@ -689,7 +791,22 @@ class VoiceAssistant:
         print("提示: 说出任意唤醒词即可唤醒对应的 assistant，支持连续对话")
 
     def _init_speaker_verification(self):
-        """初始化声纹验证系统"""
+        """初始化声纹验证系统。
+
+        默认保持作者的强制声纹行为。部署或排障时可在 .env 中设置
+        SPEAKER_VERIFICATION_ENABLED=false 暂时关闭，避免无效/缺失样本导致
+        所有唤醒请求被拒绝。重新录入有效声纹后删除该配置或设为 true 即可恢复。
+        """
+        enabled_value = os.environ.get("SPEAKER_VERIFICATION_ENABLED", "true").strip().lower()
+        if enabled_value in {"0", "false", "no", "off"}:
+            self._speaker_enabled = False
+            self._speaker_extractor = None
+            self._speaker_manager = None
+            self._speaker_embeddings = {}
+            self._verified_speaker_name = None
+            print("[声纹] 验证已由 SPEAKER_VERIFICATION_ENABLED=false 禁用")
+            return
+
         speakers = _load_speakers()
 
         if not speakers:
@@ -1070,12 +1187,80 @@ class VoiceAssistant:
         print(f"[切换] 已切换到: {self.current_cfg['name']} ({assistant_id})")
         return True
 
+    def _on_task_event(self, event: TaskEvent):
+        """只排入用户真正需要知道的阶段通知，并按任务/阶段去重。"""
+        if event.status not in {"running", "waiting_user", "succeeded", "failed", "interrupted"}:
+            return
+        key = (event.task_id, event.status, event.stage)
+        if key in self._task_notice_seen:
+            return
+        self._task_notice_seen.add(key)
+        # Generic lifecycle announcements add latency without information.
+        # Speak only a concrete stage, a question, an error, or the final result.
+        if event.status == "running" and event.stage == "started":
+            return
+        message = event.message
+        generic_messages = {
+            "任务已开始。",
+            "任务开始。",
+            "任务完成。",
+            "Task started.",
+            "Task completed.",
+        }
+        if not message or message.strip() in generic_messages:
+            return
+        message = _clean_for_tts(message)
+        if message:
+            with self._task_notice_lock:
+                generation = self._task_notice_generation
+            self._task_notifications.put((generation, message[:500]))
+
+    def _task_notification_loop(self):
+        """在 Jarvis 空闲时播报一句话阶段通知，不播报工具过程。"""
+        while not self.stop_event.is_set():
+            try:
+                generation, message = self._task_notifications.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            while not self.stop_event.is_set() and (
+                self._is_processing or is_tts_playing() or not self.is_awake
+            ):
+                with self._task_notice_lock:
+                    if generation != self._task_notice_generation:
+                        break
+                time.sleep(0.2)
+            if self.stop_event.is_set():
+                return
+            with self._task_notice_lock:
+                if generation != self._task_notice_generation:
+                    continue
+            if not self.is_awake:
+                continue
+            try:
+                self.visual.show_ai_text(message)
+                text_to_speech_play(message)
+                while is_tts_playing() and not self.stop_event.is_set():
+                    time.sleep(0.05)
+            except Exception:
+                _diag.exception("任务通知播报失败")
+
+    def _clear_task_notifications(self):
+        # Invalidate both queued notices and a notice already taken by the
+        # speaker thread but waiting for Jarvis to become idle/awake.
+        with self._task_notice_lock:
+            self._task_notice_generation += 1
+        while True:
+            try:
+                self._task_notifications.get_nowait()
+            except queue.Empty:
+                break
+
     def _init_openclaw(self):
         """初始化 OpenClaw bridge"""
         assistant_id = self.current_cfg["id"]
         if self.openclaw:
             # 如果有旧的，先发送停止，再关闭其 WebSocket 长连接（避免切换时连接泄漏）
-            self.openclaw.send_stop_command()
+            self.openclaw.abort_all_runs()
             close = getattr(self.openclaw, "close", None)
             if callable(close):
                 close()
@@ -1342,25 +1527,13 @@ class VoiceAssistant:
         if _corrected != _recog:
             print(f"[文本纠错] {_recog!r} → {_corrected!r}")
         _recog = _corrected
-        _is_exit = _recog in EXIT_KEYWORDS or _recog in INSTANT_EXIT_FUZZY
+        _is_exit = _is_exit_command(_recog)
         if _is_exit:
-            print(f"收到退出指令: {recognition_result.strip()}")
-            self._interrupt_openclaw()
-            # self._clear_openclaw_context()
-            self.jarvis.on_exit()
-            self.visual.clear_texts()
-            self.visual.hide_effects()
-            if not _is_instant_exit(_recog):
-                play_prebuilt_voice("exit", _random_exit_line())
-                while is_tts_playing():
-                    time.sleep(0.05)
-            self._clear_queue()
-            self.is_awake = False
-            self.continuous_mode = False
+            print(f"收到退出指令（立即执行）: {recognition_result.strip()}")
+            self.exit_standby(instant=True)
             self._vad_stream = None
             self._audio_buffer = []
             self._speech_started = False
-            print("\n已退出监听，等待唤醒词...")
             return False
 
         self.visual.show_user_text(_recog)
@@ -1655,18 +1828,12 @@ class VoiceAssistant:
                             if _dnd_mode:
                                 keyword_stream = self.keyword_spotter.create_stream()
                                 continue
-                            if result.strip() in EXIT_KEYWORDS:
-                                print(f"\n检测到退出指令: {result}")
+                            if _is_exit_command(result.strip()):
+                                print(f"\n检测到退出指令（立即执行）: {result}")
                                 stop_audio_stream()
-                                self._clear_queue()
-                                play_prebuilt_voice("exit", "Standing by.")
-                                while is_tts_playing():
-                                    time.sleep(0.05)
-                                time.sleep(0.1)
-                                self._clear_queue()
+                                self.exit_standby(instant=True)
                                 keyword_stream = self.keyword_spotter.create_stream()
                                 start_audio_stream()
-                                time.sleep(0.05)
                                 self._clear_queue()
                                 continue
 
@@ -1739,32 +1906,24 @@ class VoiceAssistant:
                                 speech_started = False
 
                             self.visual.show_wake_effect()
-                            # 唤醒后发"voice-assistant-wake-up"给后端引擎，由引擎返回
-                            # 问候播报。改为在线程里跑 + 立即恢复音频流，支持唤醒后打断。
-                            _wake_ts = time.strftime("%Y-%m-%d %H:%M:%S")
-                            wake_thread = threading.Thread(
-                                target=self._on_recognized,
-                                args=(f"voice-assistant-wake-up-{_wake_ts}",),
-                                daemon=True,
-                            )
-                            wake_thread.start()
 
-                            # 唤醒线程在后台跑，主循环恢复音频流后检测打断。
-                            # 返回后必须复位 suppress（它在上方 1597 行附近被置 True），否则
-                            # 后续用户每句识别结果都会被丢弃，最终静音超时误退出。
+                            # The wake response must be deterministic and local.
+                            # A prebuilt 1.36 s Piper clip removes the remote-model
+                            # round trip and guarantees the preferred English voice.
+                            play_prebuilt_voice(
+                                "wake_ack",
+                                "At your service, sir.",
+                            )
+
+                            # Start listening immediately after the acknowledgement.
+                            # Clearing the queue here prevents Jarvis hearing its own
+                            # wake line without adding an arbitrary post-TTS delay.
                             self._suppress_recognition_until_tts_done = False
                             self._ignore_next_result = False
-                            self._last_wake_time = (
-                                time.time()
-                            )  # 记录唤醒时间，唤醒后保护期内跳过退出检测
-
-                            for _ in range(20):
-                                self._clear_queue()
+                            self._last_wake_time = time.time()
+                            self._clear_queue()
                             recognition_result = ""
                             start_audio_stream()
-                            time.sleep(0.05)
-                            for _ in range(20):
-                                self._clear_queue()
                             continue
                     if not self.is_awake:
                         continue
@@ -1795,7 +1954,9 @@ class VoiceAssistant:
                         self.visual.show_user_text(result)
 
                     _early_recog = (
-                        recognition_result.strip() if recognition_result else ""
+                        _apply_text_corrections(recognition_result.strip())
+                        if recognition_result
+                        else ""
                     )
                     # 打断后 2 秒内、唤醒后 2 秒内跳过退出检测，避免残留音频误触发
                     _recent_interrupt = (time.time() - self._last_interrupt_time) < 2.0
@@ -1804,19 +1965,11 @@ class VoiceAssistant:
                         _early_recog
                         and not _recent_interrupt
                         and not _recent_wake
-                        and (
-                            _early_recog in EXIT_KEYWORDS
-                            or _early_recog in INSTANT_EXIT_FUZZY
-                        )
+                        and _is_exit_command(_early_recog)
                     )
                     if _early_exit:
-                        _is_instant = _is_instant_exit(_early_recog)
-                        if _is_instant:
-                            print(f"\n收到退出指令（立即执行）: {_early_recog}")
-                        else:
-                            print(f"\n收到退出指令（延时1s执行）: {_early_recog}")
-                            time.sleep(1.0)
-                        self.exit_standby(instant=_is_instant)
+                        print(f"\n收到退出指令（立即执行）: {_early_recog}")
+                        self.exit_standby(instant=True)
                         recognition_result = ""
                         recognition_stream = self.recognizer.create_stream()
                         stop_audio_stream()
@@ -1881,7 +2034,9 @@ class VoiceAssistant:
                             stop_audio_stream()
                             self._clear_queue()
 
-                            _recog = recognition_result.strip()
+                            _recog = _apply_text_corrections(recognition_result.strip())
+                            if _recog != recognition_result.strip():
+                                print(f"[文本纠错] {recognition_result.strip()!r} → {_recog!r}")
                             # 打断后 2 秒内、唤醒后 2 秒内跳过退出检测，避免残留音频误触发
                             _recent_interrupt = (
                                 time.time() - self._last_interrupt_time
@@ -1890,32 +2045,14 @@ class VoiceAssistant:
                             _is_exit = (
                                 not _recent_interrupt
                                 and not _recent_wake
-                                and (
-                                    _recog in EXIT_KEYWORDS
-                                    or _recog in INSTANT_EXIT_FUZZY
-                                )
+                                and _is_exit_command(_recog)
                             )
                             if _is_exit:
-                                print(f"收到退出指令: {recognition_result.strip()}")
-                                self._interrupt_openclaw()
-                                # self._clear_openclaw_context()
+                                print(f"收到退出指令（立即执行）: {recognition_result.strip()}")
                                 stop_audio_stream()
-                                self._clear_queue()
-                                self.jarvis.on_exit()
-                                self.visual.clear_texts()
-                                self.visual.hide_effects()
-                                if not _is_instant_exit(_recog):
-                                    play_prebuilt_voice("exit", _random_exit_line())
-                                    while is_tts_playing():
-                                        time.sleep(0.05)
-                                self._clear_queue()
-                                self.is_awake = False
-                                self.continuous_mode = False
+                                self.exit_standby(instant=True)
                                 recognition_result = ""
-                                print("\n已退出监听，等待唤醒词...")
-                                start_audio_stream()
-                                time.sleep(0.05)
-                                self._clear_queue()
+                                reset_audio_stream()
                                 keyword_stream = self.keyword_spotter.create_stream()
                                 continue
 
@@ -2005,25 +2142,19 @@ class VoiceAssistant:
         stop_audio_stream()
 
     def _interrupt_openclaw(self):
-        """执行打断操作：发送 /stop、取消当前请求、停止 TTS"""
-        print("\n[打断] 检测到唤醒词，执行打断...")
-        # 发送 /stop 命令（异步）
-        self.openclaw.send_stop_command()
-        # 取消当前请求（同步标记）
+        """普通插话：只中止 Jarvis 当前 run，Executor 继续执行。"""
+        print("\n[打断] 正在中断 Jarvis 当前回复...")
+        self.openclaw.abort_current_run()
         self.openclaw.cancel_current_request()
-        # 设置停止标志，用于阻塞等待循环
         self._stop_openclaw_request.set()
-        # 立即重置状态，确保可以重新唤醒
         self._is_openclaw_busy = False
         self._is_processing = False
         self.continuous_mode = False
         if hasattr(self, "_waiting_active"):
             self._waiting_active.clear()
-        # 停止 TTS 播放
         stop_tts()
-        # 记录打断时间，用于防止后续误触发退出检测
         self._last_interrupt_time = time.time()
-        print("[打断] 已发出中断信号，状态已重置")
+        print("[打断] Jarvis 当前回复已中断，后台任务继续")
 
     def _interrupt_openclaw_silent(self):
         """静默中断：仅取消请求和重置状态，不发送 /stop 命令
@@ -2050,7 +2181,7 @@ class VoiceAssistant:
 
     def _on_recognized(self, text: str):
         """识别结果 → 发送给 OpenClaw → 整体合成播报回复"""
-        print(f"\n[→ OpenClaw] {text}")
+        print(f"\n[→ OpenClaw] 已接收语音输入（{len(text)} 字）")
 
         # 在发送给 OpenClaw 之前的一瞬间，还原特效大小
         self.visual.reset_speaking_scale()
@@ -2262,7 +2393,7 @@ class VoiceAssistant:
                     break
                 except queue.Empty:
                     if self._stop_openclaw_request.is_set():
-                        self.openclaw.send_stop_command()
+                        self.openclaw.abort_current_run()
                         self.openclaw.cancel_current_request()
                         print("\n[打断] OpenClaw 请求已中断")
                         return
@@ -2329,36 +2460,81 @@ class VoiceAssistant:
     def stop(self):
         """停止语音助手"""
         self.stop_event.set()
+        if hasattr(self, "task_broker"):
+            self.task_broker.stop(cancel_running=True)
         print("语音助手已关闭。")
 
     def exit_standby(self, instant: bool = False):
-        """执行退下操作：从连续对话模式回到待机模式"""
-        # 已经处于待机状态，跳过重复退出（防止 TTS 回声反复触发）
-        if not self.is_awake and not self.continuous_mode:
-            print("[exit_standby] 已在待机状态，跳过")
-            return
+        """执行退下操作：先立即回到待机，再取消所有后台活动。
+
+        ``instant=True`` 用于明确的本地退出口令：不播放退出话术、不等待
+        TTS 或远端取消完成，确保麦克风状态立即退出连续对话。
+        """
+        with self._exit_state_lock:
+            if self._exit_in_progress:
+                print("[exit_standby] 退出流程已在执行，忽略重复信号")
+                return
+            self._exit_in_progress = True
+
+        was_active = self.is_awake or self.continuous_mode
         print("\n[收到退下信号]")
-        # 使用静默中断，避免重复发送 /stop 命令
-        self._interrupt_openclaw_silent()
-        # self._clear_openclaw_context()
-        if hasattr(self, "_waiting_active"):
-            self._waiting_active.clear()
-        self.jarvis.on_exit()
-        self.visual.clear_texts()
-        self.visual.hide_effects()
+
+        # 本地状态必须先切换；OpenClaw/Executor 的取消可能涉及 I/O，不能
+        # 让这些操作拖住“退下/退出”的即时响应。
         self.is_awake = False
         self.continuous_mode = False
+        self._is_openclaw_busy = False
+        self._is_processing = False
+        self._stop_openclaw_request.set()
         self._verified_speaker_name = None
         self._conv_audio_buffer.clear()
-        play_prebuilt_voice("exit", _random_exit_line())
-        while is_tts_playing():
-            time.sleep(0.05)
+        if hasattr(self, "_waiting_active"):
+            self._waiting_active.clear()
+        stop_tts()
         self._clear_queue()
-        # 通知主循环重置 keyword_stream 和 audio_stream
         self._keyword_stream_reset_event.set()
-        # 清除停止标志，确保不影响后续唤醒
-        self._stop_openclaw_request.clear()
+
+        if was_active:
+            self.jarvis.on_exit()
+            self.visual.clear_texts()
+            self.visual.hide_effects()
+
+        if not instant and was_active:
+            play_prebuilt_voice("exit", _random_exit_line())
+            while is_tts_playing():
+                time.sleep(0.05)
+
         print("\n已退出监听，等待唤醒词...")
+
+        def _cancel_all_activity():
+            try:
+                # 静默取消当前请求及全部后台 Executor 任务。每一步独立
+                # 兜底，避免某个后端异常阻止其余清理。
+                for label, action in (
+                    ("取消当前 OpenClaw 请求", self.openclaw.cancel_current_request),
+                    ("中止全部 OpenClaw run", self.openclaw.abort_all_runs),
+                    ("取消全部后台任务", self.task_broker.cancel_all),
+                    ("中止全部 Executor run", self.task_broker.abort_all_executor_runs),
+                    ("清除任务通知", self._clear_task_notifications),
+                ):
+                    try:
+                        action()
+                    except Exception as exc:
+                        print(f"[exit_standby] {label}失败: {exc}")
+            finally:
+                self._last_interrupt_time = time.time()
+                self._stop_openclaw_request.clear()
+                with self._exit_state_lock:
+                    self._exit_in_progress = False
+
+        if instant:
+            threading.Thread(
+                target=_cancel_all_activity,
+                name="exit-cleanup",
+                daemon=True,
+            ).start()
+        else:
+            _cancel_all_activity()
 
     def _restart_assistant(self):
         """重启语音助手：执行 start.sh 或 start.bat 脚本"""
