@@ -7,21 +7,79 @@ import time
 _is_windows = sys.platform.startswith("win") or platform.system() == "Windows"
 _is_macos = platform.system() == "Darwin"
 
-# 输出设备原生采样率缓存。TTS 模型多为 22050Hz，而声卡常工作在 44100/48000Hz，
-# 直接以 22050Hz 调用 sd.play 会让 PortAudio/CoreAudio 实时变采样，在部分机器上
-# 产生明显的电流杂音/咝咝声。播放前先用 soxr 高质量重采样到设备原生采样率，
-# 让 PortAudio 打开一个采样率匹配的流，从根源上消除这种杂音。
+# 输出设备和采样率缓存。AUDIO_OUTPUT_DEVICE 支持设备编号、完整/部分名称，
+# 以及 macOS 的特殊值 "builtin"（内置扬声器）。
+_output_device = None
+_output_device_setting = None
+_output_device_resolved = False
 _output_sr = None
 
 
+def _resolve_output_device():
+    """解析显式输出设备；未配置或找不到时返回 None（使用系统默认）。"""
+    global _output_device, _output_device_setting, _output_device_resolved, _output_sr
+
+    setting = os.environ.get("AUDIO_OUTPUT_DEVICE", "").strip()
+    if _output_device_resolved and setting == _output_device_setting:
+        return _output_device
+
+    _output_device_setting = setting
+    _output_device_resolved = True
+    _output_device = None
+    _output_sr = None
+    if not setting:
+        return None
+
+    try:
+        import sounddevice as sd
+
+        devices = sd.query_devices()
+        if setting.isdigit():
+            index = int(setting)
+            if 0 <= index < len(devices) and devices[index]["max_output_channels"] > 0:
+                _output_device = index
+        else:
+            normalized = setting.casefold()
+            candidates = []
+            for index, device in enumerate(devices):
+                if device["max_output_channels"] <= 0:
+                    continue
+                name = str(device["name"])
+                folded = name.casefold()
+                if normalized == "builtin":
+                    if (
+                        ("speaker" in folded or "扬声器" in name)
+                        and ("macbook" in folded or "imac" in folded or "built-in" in folded)
+                    ):
+                        candidates.append((0, index, name))
+                elif folded == normalized:
+                    candidates.append((0, index, name))
+                elif normalized in folded:
+                    candidates.append((1, index, name))
+            if candidates:
+                candidates.sort()
+                _output_device = candidates[0][1]
+
+        if _output_device is None:
+            print(f"[音频] 未找到输出设备 {setting!r}，回退系统默认输出")
+        else:
+            print(f"[音频] 固定输出设备: {devices[_output_device]['name']}")
+    except Exception as exc:
+        print(f"[音频] 解析输出设备失败，回退系统默认输出: {type(exc).__name__}")
+        _output_device = None
+
+    return _output_device
+
+
 def _device_output_samplerate() -> int:
-    """查询并缓存默认输出设备的原生采样率，失败返回 0。"""
+    """查询并缓存目标输出设备的原生采样率，失败返回 0。"""
     global _output_sr
     if _output_sr is None:
         try:
             import sounddevice as sd
 
-            info = sd.query_devices(kind="output")
+            device = _resolve_output_device()
+            info = sd.query_devices(device=device, kind="output")
             _output_sr = int(info["default_samplerate"])
         except Exception:
             _output_sr = 0
@@ -57,7 +115,7 @@ def play_array(audio, sr, volume: float = 1.0, blocking: bool = True, stop_check
         audio = audio * np.float32(volume)
     np.clip(audio, -1.0, 1.0, out=audio)  # 兜底防削波
 
-    sd.play(audio, samplerate=sr)
+    sd.play(audio, samplerate=sr, device=_resolve_output_device())
     if blocking:
         if stop_check is None:
             sd.wait()
@@ -75,12 +133,12 @@ def play_audio_file(file_path: str, volume: float = 0.5, blocking: bool = False)
     if not os.path.exists(file_path):
         return False
     try:
-        if _is_windows:
+        # 显式设备只能通过 sounddevice 选择；afplay 永远跟随 macOS 系统默认。
+        # 因此配置 AUDIO_OUTPUT_DEVICE 后，提示音和 TTS 统一走同一播放出口。
+        if _is_windows or (_is_macos and _resolve_output_device() is not None):
             import soundfile as sf
 
             data, sr = sf.read(file_path, dtype="float32")
-            if data.ndim > 1:
-                data = data[:, 0]
             play_array(data, sr, volume=volume, blocking=blocking)
         elif _is_macos:
             cmd = ["afplay", "-v", str(volume), file_path]
@@ -98,19 +156,24 @@ def play_audio_file(file_path: str, volume: float = 0.5, blocking: bool = False)
                 except (FileNotFoundError, subprocess.CalledProcessError):
                     continue
         return True
-    except Exception:
+    except Exception as exc:
+        print(f"[音频] 播放失败: {type(exc).__name__}: {exc}")
         return False
 
 
 def stop_audio():
     try:
-        if _is_windows:
+        # TTS/显式设备播放使用 PortAudio；始终先停止它。
+        try:
             import sounddevice as sd
 
             sd.stop()
-        elif _is_macos:
+        except Exception:
+            pass
+
+        if _is_macos:
             subprocess.run(["pkill", "-f", "afplay"], capture_output=True)
-        else:
+        elif not _is_windows:
             for player in ["pkill", "killall"]:
                 try:
                     subprocess.run([player, "-f", "aplay"], capture_output=True)

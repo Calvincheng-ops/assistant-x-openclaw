@@ -165,6 +165,7 @@ class OpenClawBridgeWebSocket:
         self._on_start: Optional[Callable[[], None]] = None
         self._on_end: Optional[Callable[[], None]] = None
         self._stream_run_id: Optional[str] = None
+        self._stream_run_lock = threading.Lock()
         self._stream_full_text: str = ""
         # 已通过 on_chunk 发出的累计长度。chat 事件携带的是累计文本，
         # 这里据此切出"增量" chunk，与 HTTP 桥/上层 _on_stream_chunk(append) 的约定一致。
@@ -211,8 +212,29 @@ class OpenClawBridgeWebSocket:
                 logger.warning("关闭 WebSocket 失败: %s", e)
         self._ws = None
 
+    def abort_current_run(self) -> bool:
+        """只中止当前 runId；普通语音插话必须使用这个方法。"""
+        if not self.token:
+            logger.error("Gateway token 不可用")
+            return False
+        with self._stream_run_lock:
+            run_id = self._stream_run_id
+        if not run_id:
+            return False
+        threading.Thread(
+            target=self._abort_run_sync,
+            args=(run_id,),
+            daemon=True,
+            name="bridge-abort-run",
+        ).start()
+        return True
+
+    def abort_all_runs(self) -> bool:
+        """中止本 session 的全部 run；只用于退出或全量取消。"""
+        return self.send_stop_command()
+
     def send_stop_command(self) -> bool:
-        """异步中断：WebSocket chat.abort。
+        """异步中断整个 session：WebSocket chat.abort。
 
         chat.abort 在 runtime 是 O(1) 的 cancel，不需要等任何回复。"""
         if not self.token:
@@ -711,6 +733,24 @@ class OpenClawBridgeWebSocket:
     # 异步 control 命令（chat.abort / sessions.reset / sessions.compact）
     # ─────────────────────────────────────────────────────────────────
 
+    def _abort_run_sync(self, run_id: str) -> None:
+        try:
+            if not self._ensure_connected():
+                return
+            response = self._rpc(
+                "chat.abort",
+                {"sessionKey": self._session_key(), "runId": run_id},
+                timeout=8,
+            )
+            if response is None:
+                logger.warning("按 runId 中止超时")
+            elif response.get("ok"):
+                logger.info("已按 runId 精确中止当前回复")
+            else:
+                logger.warning("按 runId 中止失败: %s", response.get("error"))
+        except Exception as exc:
+            logger.error("按 runId 中止异常: %s", exc)
+
     def _send_stop_sync(self) -> None:
         try:
             if not self._ensure_connected():
@@ -789,7 +829,7 @@ class OpenClawBridgeWebSocket:
             return None
 
         request_id = self.start_request()
-        logger.info("发送(流式 WS): %s [request_id=%s]", text, request_id)
+        logger.info("发送流式请求 [request_id=%s chars=%d]", request_id, len(text))
 
         self._on_chunk = on_chunk
         self._on_tool_call = on_tool_call
@@ -797,7 +837,8 @@ class OpenClawBridgeWebSocket:
         self._on_end = on_end
         self._stream_full_text = ""
         self._stream_emitted_len = 0
-        self._stream_run_id = None
+        with self._stream_run_lock:
+            self._stream_run_id = None
         self._stream_done.clear()
 
         try:
@@ -827,7 +868,8 @@ class OpenClawBridgeWebSocket:
             if not run_id:
                 logger.error("chat.send 响应缺 runId: %s", resp)
                 return None
-            self._stream_run_id = run_id
+            with self._stream_run_lock:
+                self._stream_run_id = run_id
             logger.info("chat.send 接受 runId=%s", run_id)
 
             # 等待 final 事件
@@ -870,6 +912,9 @@ class OpenClawBridgeWebSocket:
             self._on_tool_call = None
             self._on_start = None
             self._on_end = None
+            with self._stream_run_lock:
+                if self._stream_run_id == locals().get("run_id"):
+                    self._stream_run_id = None
 
     # ─────────────────────────────────────────────────────────────────
     # 非流式兼容接口（保留原 HTTP 接口语义，方便上层不改）

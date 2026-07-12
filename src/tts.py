@@ -66,7 +66,7 @@ def _clean_text_for_tts(text: str) -> str:
     cleaned = cleaned.strip()
 
     if not cleaned:
-        logger.warning(f"文本清理后为空，使用原始文本: {text}")
+        logger.warning("文本清理后为空，使用原始文本 [chars=%d]", len(text))
         cleaned = text.strip()
 
     return cleaned
@@ -97,14 +97,25 @@ def _batch_sentences(text: str, max_sentences: int = 4):
 
 def _play_prebuilt_voice_sync(name: str) -> bool:
     voices_dir = os.path.join(os.path.dirname(__file__), "..", "data", "voices")
-    file_path = os.path.join(voices_dir, f"{name}.mp3")
+    # Short wake acknowledgements are stored as WAV to avoid MP3 decode/startup
+    # overhead.  Keep MP3 support for the existing longer clips.
+    file_path = next(
+        (
+            os.path.join(voices_dir, f"{name}.{ext}")
+            for ext in ("wav", "mp3")
+            if os.path.exists(os.path.join(voices_dir, f"{name}.{ext}"))
+        ),
+        None,
+    )
 
-    if not os.path.exists(file_path):
+    if not file_path:
         return False
 
     try:
         _tts_playing.set()
-        audio.play_audio_file(file_path, volume=1.0, blocking=True)
+        if not audio.play_audio_file(file_path, volume=1.0, blocking=True):
+            logger.error("预生成音频播放失败: %s", name)
+            return False
         return True
     except Exception as e:
         logger.error(f"播放预生成音频失败: {e}")
@@ -118,28 +129,28 @@ def play_prebuilt_voice(name: str, fallback_text: str = None):
         return
 
     if fallback_text:
-        logger.info(f"预生成音频不可用，使用实时合成: {fallback_text}")
+        logger.info("预生成音频不可用，使用实时合成 [chars=%d]", len(fallback_text))
         text_to_speech_play(fallback_text)
     else:
         logger.error(f"预生成音频不存在且无后备文本: {name}")
 
 
 def text_to_speech_play(text: str, speed: float = 1.0, **kwargs):
-    print(f"[DEBUG tts] text_to_speech_play called: {text[:30]}...")
+    print(f"[DEBUG tts] text_to_speech_play called ({len(text) if text else 0} chars)")
     if not text:
         print("[TTS] 文本为空")
         return
 
     cleaned_text = _clean_text_for_tts(text)
     if not cleaned_text:
-        print(f"[TTS] 文本清理后为空: {text[:50]}")
+        print(f"[TTS] 文本清理后为空（{len(text)} 字）")
         return
 
     print(f"[TTS] 开始合成 {len(cleaned_text)} 字...", flush=True)
 
     def _speak():
         try:
-            print(f"[DEBUG tts] _speak called, text={cleaned_text[:20]}...")
+            print(f"[DEBUG tts] _speak called ({len(cleaned_text)} chars)")
             if not _assistant_tts.is_available():
                 print("[TTS] TTS 不可用")
                 return

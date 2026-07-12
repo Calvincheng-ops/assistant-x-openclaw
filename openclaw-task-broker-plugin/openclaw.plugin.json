@@ -1,0 +1,16 @@
+{
+  "id": "jarvis-task-broker",
+  "name": "Jarvis Task Broker",
+  "description": "Connects Jarvis and Executor to the local FIFO task broker",
+  "contracts": {
+    "tools": ["task_submit", "task_progress", "task_status", "task_cancel"]
+  },
+  "activation": {"onStartup": true},
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "baseUrl": {"type": "string", "default": "http://127.0.0.1:18790"}
+    }
+  }
+}
