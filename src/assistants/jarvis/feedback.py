@@ -22,6 +22,7 @@ except ImportError:
     audio = None
 
 VOICES_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "..", "data", "voices")
+SOUND_EFFECT_VOLUME = float(os.environ.get("SOUND_EFFECT_VOLUME", "1.0"))
 
 _JAWESOME_SOUNDS = {
     "init": "system_ready.wav",
@@ -103,7 +104,14 @@ class JarvisFeedback(AssistantFeedback):
             self._last_sound_time[sound_name] = current_time
             
             print(f"[JARVIS] 播放音效: {sound_name}")
-            audio.play_audio_file(sound_file, volume=0.5)
+            # This method already runs in a background thread. Waiting for the
+            # short clip prevents a later TTS/output call from replacing it
+            # before the first 100-250 ms effect becomes audible.
+            audio.play_audio_file(
+                sound_file,
+                volume=SOUND_EFFECT_VOLUME,
+                blocking=True,
+            )
         except Exception as e:
             print(f"[JARVIS] 播放音效失败 {sound_name}: {type(e).__name__}: {e}")
 

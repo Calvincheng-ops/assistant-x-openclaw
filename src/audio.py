@@ -13,6 +13,73 @@ _output_device = None
 _output_device_setting = None
 _output_device_resolved = False
 _output_sr = None
+_input_device = None
+_input_device_setting = None
+_input_device_resolved = False
+
+
+def resolve_input_device():
+    """Resolve AUDIO_INPUT_DEVICE to a PortAudio input device index.
+
+    Supported values mirror AUDIO_OUTPUT_DEVICE: numeric index, exact/partial
+    device name, or ``builtin`` for the Mac's built-in microphone.  Returning
+    None deliberately keeps PortAudio's system default behavior.
+    """
+    global _input_device, _input_device_setting, _input_device_resolved
+
+    setting = os.environ.get("AUDIO_INPUT_DEVICE", "").strip()
+    if _input_device_resolved and setting == _input_device_setting:
+        return _input_device
+
+    _input_device_setting = setting
+    _input_device_resolved = True
+    _input_device = None
+    if not setting:
+        return None
+
+    try:
+        import sounddevice as sd
+
+        devices = sd.query_devices()
+        if setting.isdigit():
+            index = int(setting)
+            if 0 <= index < len(devices) and devices[index]["max_input_channels"] > 0:
+                _input_device = index
+        else:
+            normalized = setting.casefold()
+            candidates = []
+            for index, device in enumerate(devices):
+                if device["max_input_channels"] <= 0:
+                    continue
+                name = str(device["name"])
+                folded = name.casefold()
+                if normalized == "builtin":
+                    if (
+                        ("microphone" in folded or "mic" in folded or "麦克风" in name)
+                        and (
+                            "macbook" in folded
+                            or "imac" in folded
+                            or "built-in" in folded
+                        )
+                    ):
+                        candidates.append((0, index, name))
+                elif folded == normalized:
+                    candidates.append((0, index, name))
+                elif normalized in folded:
+                    candidates.append((1, index, name))
+            if candidates:
+                candidates.sort()
+                _input_device = candidates[0][1]
+
+        if _input_device is None:
+            print(f"[音频] 未找到输入设备 {setting!r}，回退系统默认输入")
+        else:
+            print(f"[音频] 固定输入设备: {devices[_input_device]['name']}")
+    except Exception as exc:
+        print(f"[音频] 解析输入设备失败，回退系统默认输入: {type(exc).__name__}")
+        _input_device = None
+
+    return _input_device
 
 
 def _resolve_output_device():

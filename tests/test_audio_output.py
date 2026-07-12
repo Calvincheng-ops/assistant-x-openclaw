@@ -13,6 +13,20 @@ class AudioOutputTest(unittest.TestCase):
         audio._output_device_setting = None
         audio._output_device_resolved = False
         audio._output_sr = None
+        audio._input_device = None
+        audio._input_device_setting = None
+        audio._input_device_resolved = False
+
+    def test_builtin_selects_mac_microphone(self):
+        devices = [
+            {"name": "“阿豪的iPhone16pro”的麦克风", "max_input_channels": 1},
+            {"name": "OrayVirtualAudioDevice", "max_input_channels": 2},
+            {"name": "MacBook Air麦克风", "max_input_channels": 1},
+        ]
+        with mock.patch.dict(os.environ, {"AUDIO_INPUT_DEVICE": "builtin"}), mock.patch(
+            "sounddevice.query_devices", return_value=devices
+        ):
+            self.assertEqual(audio.resolve_input_device(), 2)
 
     def test_builtin_selects_mac_speakers(self):
         devices = [

@@ -203,6 +203,8 @@ except ImportError:
     print("请先安装 sounddevice：pip install sounddevice")
     sys.exit(1)
 
+import audio as audio_io
+
 try:
     import numpy as np
 except ImportError:
@@ -1300,7 +1302,8 @@ class VoiceAssistant:
             )
             print(f"  {i}: {name}")
 
-        default_idx = sd.default.device[0]
+        configured_idx = audio_io.resolve_input_device()
+        default_idx = configured_idx if configured_idx is not None else sd.default.device[0]
         if default_idx is not None and default_idx < len(devices):
             dev = devices[default_idx]
             name = (
@@ -1607,6 +1610,7 @@ class VoiceAssistant:
                     channels=1,
                     dtype="float32",
                     samplerate=self.sample_rate,
+                    device=audio_io.resolve_input_device(),
                     callback=self._audio_callback,
                 )
                 audio_stream.start()
@@ -1906,6 +1910,11 @@ class VoiceAssistant:
                                 speech_started = False
 
                             self.visual.show_wake_effect()
+                            self.jarvis.play_sound("wake")
+                            # wake.wav is intentionally short; let it finish
+                            # before the spoken acknowledgement opens another
+                            # output stream.
+                            time.sleep(0.15)
 
                             # The wake response must be deterministic and local.
                             # A prebuilt 1.36 s Piper clip removes the remote-model
